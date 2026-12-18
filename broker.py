@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import asyncio, base64, hmac, json, os, re, secrets, socket, subprocess, time
+import asyncio, base64, hmac, json, os, re, secrets, socket, ssl, subprocess, time
 import aiohttp
 from aiohttp import web
 
@@ -72,23 +72,23 @@ def load():
             sh(["docker", "rm", "-f", sess["name"]])
     save()
 
-def port_open(port):
-    s = socket.socket()
-    s.settimeout(0.4)
+def service_ready(port):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
     try:
-        s.connect(("127.0.0.1", port))
-        return True
+        with socket.create_connection(("127.0.0.1", port), 1) as raw:
+            with ctx.wrap_socket(raw, server_hostname="localhost") as sock:
+                sock.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                return sock.recv(32).startswith(b"HTTP/")
     except OSError:
         return False
-    finally:
-        s.close()
 
-def clear_locks(home):
-    for browser in ("google-chrome", "chromium"):
-        for lock in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
-            path = os.path.join(home, ".config", browser, lock)
-            if os.path.lexists(path):
-                os.remove(path)
+def clear_locks(profile):
+    for lock in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        path = os.path.join(profile, lock)
+        if os.path.lexists(path):
+            os.remove(path)
 
 def page(title, body, status=200):
     html = f"""<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -128,10 +128,13 @@ async def start_container(user):
     sid = secrets.token_urlsafe(24)
     name = f"br-{user}"
     home = os.path.join(ROOT, "homes", user)
-    os.makedirs(home, exist_ok=True)
+    profile = os.path.join(home, "chrome")
+    os.makedirs(profile, exist_ok=True)
     os.chown(home, 1000, 1000)
+    os.chown(profile, 1000, 1000)
     os.chmod(home, 0o700)
-    clear_locks(home)
+    os.chmod(profile, 0o700)
+    clear_locks(profile)
     sh(["docker", "rm", "-f", name])
     vnc = secrets.token_hex(12)
     auth = "Basic " + base64.b64encode(f"kasm_user:{vnc}".encode()).decode()
@@ -140,7 +143,7 @@ async def start_container(user):
         "--label", "browser.session=1", "--label", f"browser.user={user}",
         "--shm-size=1g", "--memory=3g", "--memory-swap=3g", "--cpus=2", "--pids-limit=1024",
         "-p", "127.0.0.1::6901",
-        "-v", f"{home}:/home/kasm-user",
+        "-v", f"{profile}:/home/kasm-user/.config/google-chrome",
         "-e", f"VNC_PW={vnc}", "-e", "LAUNCH_URL=https://www.google.com", "-e", "TZ=Europe/Amsterdam",
         IMAGE,
     ])
@@ -213,18 +216,46 @@ async def touch_loop(ws, sess):
         sess["last"] = time.time()
         await asyncio.sleep(5)
 
+def offered_protocols(request):
+    raw = request.headers.get("Sec-WebSocket-Protocol", "")
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
 async def ws_proxy(request, sess):
-    ws_server = web.WebSocketResponse(max_msg_size=64 * 1024 * 1024, heartbeat=20)
-    await ws_server.prepare(request)
+    offered = offered_protocols(request)
     url = f"wss://127.0.0.1:{sess['port']}{request.rel_url}"
+    headers = {"Authorization": sess["auth"]}
+    cookie = request.headers.get("Cookie")
+    if cookie:
+        headers["Cookie"] = cookie
     try:
         ws_client = await CLIENT.ws_connect(
-            url, headers={"Authorization": sess["auth"]},
-            max_msg_size=64 * 1024 * 1024, heartbeat=20, ssl=False,
+            url,
+            headers=headers,
+            protocols=offered,
+            ssl=False,
+            max_msg_size=64 * 1024 * 1024,
+            heartbeat=None,
+            timeout=60,
+            compress=0,
         )
-    except Exception:
-        await ws_server.close()
-        return ws_server
+    except Exception as exc:
+        print(f"ws upstream failed user={sess.get('user')} {type(exc).__name__}: {exc}", flush=True)
+        return web.Response(status=502, text="browser websocket failed")
+
+    selected = ws_client.protocol
+    ws_server = web.WebSocketResponse(
+        protocols=[selected] if selected else offered,
+        max_msg_size=64 * 1024 * 1024,
+        compress=False,
+        heartbeat=None,
+        timeout=60,
+    )
+    try:
+        await ws_server.prepare(request)
+    except Exception as exc:
+        print(f"ws browser handshake failed user={sess.get('user')}: {exc}", flush=True)
+        await ws_client.close()
+        raise
 
     async def pump(src, dst):
         async for msg in src:
@@ -233,6 +264,8 @@ async def ws_proxy(request, sess):
                 await dst.send_str(msg.data)
             elif msg.type == aiohttp.WSMsgType.BINARY:
                 await dst.send_bytes(msg.data)
+            elif msg.type in (aiohttp.WSMsgType.PING, aiohttp.WSMsgType.PONG):
+                continue
             else:
                 break
 
@@ -275,7 +308,7 @@ async def starting(request):
     sess = SESSIONS.get(request.cookies.get("sid", ""))
     if not sess:
         raise web.HTTPFound("/login")
-    if port_open(sess["port"]):
+    if service_ready(sess["port"]):
         raise web.HTTPFound("/")
     if not container_up(sess["name"]):
         logs = sh(["docker", "logs", "--tail", "20", sess["name"]]).stderr
