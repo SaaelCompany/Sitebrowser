@@ -108,46 +108,15 @@ EOF
 echo "Скачиваю Chrome, это несколько минут..."
 docker pull kasmweb/chrome:1.19.0
 systemctl daemon-reload
-systemctl enable --now browser-broker
-systemctl restart browser-broker
+systemctl enable browser-broker
 
-cat > /etc/nginx/conf.d/upgrade.conf <<'EOF'
-map $http_upgrade $connection_upgrade {
-    default upgrade;
-    ''      close;
-}
-EOF
-rm -f /etc/nginx/sites-enabled/default
-cat > /etc/nginx/sites-available/browser <<EOF
-server {
-    listen 80;
-    server_name ${DOMAIN};
-    return 301 https://${DOMAIN}\$request_uri;
-}
-server {
-    listen 443 ssl;
-    server_name ${DOMAIN};
-    ssl_certificate /etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/${DOMAIN}/privkey.pem;
-    location / {
-        proxy_pass http://127.0.0.1:8080;
-        proxy_http_version 1.1;
-        proxy_set_header Host \$host;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection \$connection_upgrade;
-        proxy_set_header X-Forwarded-Proto https;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_read_timeout 3600s;
-        proxy_send_timeout 3600s;
-        proxy_buffering off;
-        client_max_body_size 50m;
-    }
-}
-EOF
+rm -f /etc/nginx/sites-enabled/default /etc/nginx/conf.d/upgrade.conf
+python3 /var/lib/browser/broker.py --write-nginx
 ln -sfn /etc/nginx/sites-available/browser /etc/nginx/sites-enabled/browser
 nginx -t
 systemctl enable nginx
 systemctl restart nginx
+systemctl restart browser-broker
 
 echo
 echo "======== ГОТОВО ========"

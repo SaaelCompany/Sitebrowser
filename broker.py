@@ -1,23 +1,22 @@
 #!/usr/bin/env python3
-import asyncio, base64, hmac, html, json, os, re, secrets, shutil, socket, ssl, subprocess, time
-import aiohttp
+import asyncio, base64, hmac, html, json, os, re, secrets, shutil, socket, ssl, subprocess, sys, time
 from aiohttp import web
 
 ROOT = "/var/lib/browser"
 STATE = os.path.join(ROOT, "sessions.json")
 USERS = os.path.join(ROOT, "users")
+DOMAIN_FILE = os.path.join(ROOT, "domain")
+NGINX_SITE = "/etc/nginx/sites-available/browser"
 IMAGE = "kasmweb/chrome:1.19.0"
 MAX_SESSIONS = 3
 IDLE_SECONDS = 600
 MAX_AGE = 12 * 3600
 USER_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
+SID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+DOMAIN_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
+AUTH_RE = re.compile(r"^Basic [A-Za-z0-9+/=]+$")
 SESSIONS = {}
 LOCK = asyncio.Lock()
-CLIENT = None
-HOP = {
-    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
-    "te", "trailers", "transfer-encoding", "upgrade",
-}
 
 def save():
     tmp = STATE + ".tmp"
@@ -91,6 +90,125 @@ def load():
         elif sess.get("name"):
             sh(["docker", "rm", "-f", sess["name"]])
     save()
+
+def read_domain():
+    try:
+        domain = open(DOMAIN_FILE, encoding="utf-8").read().strip()
+    except OSError:
+        domain = "ainiout.ru"
+    return domain if DOMAIN_RE.match(domain) else "ainiout.ru"
+
+def render_site(domain, sessions):
+    switches = []
+    named = []
+    for sess in sessions[:8]:
+        sid = str(sess.get("sid", ""))
+        auth = str(sess.get("auth", ""))
+        try:
+            port = int(sess.get("port"))
+        except (TypeError, ValueError):
+            continue
+        if not SID_RE.match(sid) or not AUTH_RE.match(auth) or not 1 <= port <= 65535:
+            continue
+        code = 461 + len(named)
+        label = f"br{len(named)}"
+        switches.append(f'            error_page {code} = @{label};')
+        switches.append(f'            if ($cookie_sid = "{sid}") {{ return {code}; }}')
+        named.append(f"""
+    location @{label} {{
+        internal;
+        proxy_pass https://127.0.0.1:{port};
+        proxy_ssl_verify off;
+        proxy_ssl_server_name on;
+        proxy_ssl_name 127.0.0.1;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $http_connection;
+        proxy_set_header Authorization "{auth}";
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_redirect https://127.0.0.1:{port}/ https://$host/;
+        proxy_redirect http://127.0.0.1:{port}/ https://$host/;
+        client_max_body_size 50m;
+    }}
+""")
+    route = "\n".join(switches)
+    if route:
+        route += "\n"
+    return f"""server {{
+    listen 80;
+    server_name {domain};
+    return 301 https://{domain}$request_uri;
+}}
+server {{
+    listen 443 ssl;
+    server_name {domain};
+    ssl_certificate /etc/letsencrypt/live/{domain}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/{domain}/privkey.pem;
+    location = /login {{
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 60s;
+    }}
+    location = /starting {{
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 60s;
+    }}
+    location / {{
+{route}            return 302 /login;
+    }}
+{''.join(named)}}}
+"""
+
+def publish_nginx():
+    routes = [
+        {"sid": sid, "port": sess.get("port"), "auth": sess.get("auth", "")}
+        for sid, sess in SESSIONS.items()
+    ]
+    text = render_site(read_domain(), routes)
+    os.makedirs(os.path.dirname(NGINX_SITE), exist_ok=True)
+    backup = NGINX_SITE + ".bak"
+    if os.path.exists(NGINX_SITE):
+        shutil.copy(NGINX_SITE, backup)
+    temporary = NGINX_SITE + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, NGINX_SITE)
+    test = sh(["nginx", "-t"])
+    if test.returncode != 0:
+        if os.path.exists(backup):
+            shutil.copy(backup, NGINX_SITE)
+        print(test.stderr.strip() or "nginx config rejected", flush=True)
+        return False
+    if os.path.exists("/run/nginx.pid"):
+        reloaded = sh(["nginx", "-s", "reload"])
+        if reloaded.returncode != 0:
+            print(reloaded.stderr.strip() or "nginx reload failed", flush=True)
+            return False
+    return True
+
+def port_busy(port):
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return False
+    probe = sh(["ss", "-Htn", "state", "established", "dport", "=", f":{port}"])
+    if probe.returncode != 0:
+        return True
+    return bool(probe.stdout.strip())
 
 def service_ready(port):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -186,121 +304,39 @@ async def start_container(user):
         "last": time.time(), "created": time.time(),
     }
     save()
+    publish_nginx()
     return sid
 
-def drop(sid):
+def drop(sid, publish=True):
     sess = SESSIONS.pop(sid, None)
-    if sess:
-        sh(["docker", "rm", "-f", sess["name"]])
-        save()
+    if not sess:
+        return False
+    sh(["docker", "rm", "-f", sess["name"]])
+    save()
+    if publish:
+        publish_nginx()
+    return True
 
 async def reaper():
     while True:
         await asyncio.sleep(20)
         now = time.time()
         async with LOCK:
+            removed = False
+            touched = False
             for sid, sess in list(SESSIONS.items()):
+                if port_busy(sess.get("port")) and now - sess["created"] <= MAX_AGE and container_up(sess["name"]):
+                    sess["last"] = now
+                    touched = True
+                    continue
                 if now - sess["last"] > IDLE_SECONDS or now - sess["created"] > MAX_AGE or not container_up(sess["name"]):
-                    drop(sid)
-
-def rewrite(value, port):
-    for prefix in (f"https://127.0.0.1:{port}", f"http://127.0.0.1:{port}"):
-        if value.startswith(prefix):
-            return value[len(prefix):] or "/"
-    return value
-
-async def http_proxy(request, sess):
-    url = f"https://127.0.0.1:{sess['port']}{request.rel_url}"
-    headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP}
-    headers["Authorization"] = sess["auth"]
-    data = await request.read()
-    try:
-        resp = await CLIENT.request(request.method, url, headers=headers, data=data, allow_redirects=False)
-    except Exception:
-        return page("Браузер", "<p>Chrome ещё поднимается. Обнови страницу через несколько секунд.</p>", 503)
-    sr = web.StreamResponse(status=resp.status)
-    for k, v in resp.headers.items():
-        if k.lower() in HOP:
-            continue
-        if k.lower() == "location":
-            v = rewrite(v, sess["port"])
-        sr.headers.add(k, v)
-    await sr.prepare(request)
-    try:
-        async for chunk in resp.content.iter_chunked(65536):
-            await sr.write(chunk)
-    finally:
-        resp.release()
-    await sr.write_eof()
-    return sr
-
-async def touch_loop(ws, sess):
-    while not ws.closed:
-        sess["last"] = time.time()
-        await asyncio.sleep(5)
-
-def offered_protocols(request):
-    raw = request.headers.get("Sec-WebSocket-Protocol", "")
-    return [part.strip() for part in raw.split(",") if part.strip()]
-
-async def ws_proxy(request, sess):
-    offered = offered_protocols(request)
-    url = f"wss://127.0.0.1:{sess['port']}{request.rel_url}"
-    headers = {"Authorization": sess["auth"]}
-    cookie = request.headers.get("Cookie")
-    if cookie:
-        headers["Cookie"] = cookie
-    try:
-        ws_client = await CLIENT.ws_connect(
-            url,
-            headers=headers,
-            protocols=offered,
-            ssl=False,
-            max_msg_size=64 * 1024 * 1024,
-            heartbeat=None,
-            timeout=60,
-            compress=0,
-        )
-    except Exception as exc:
-        print(f"ws upstream failed user={sess.get('user')} {type(exc).__name__}: {exc}", flush=True)
-        return web.Response(status=502, text="browser websocket failed")
-
-    selected = ws_client.protocol
-    ws_server = web.WebSocketResponse(
-        protocols=[selected] if selected else offered,
-        max_msg_size=64 * 1024 * 1024,
-        compress=False,
-        heartbeat=None,
-        timeout=60,
-    )
-    try:
-        await ws_server.prepare(request)
-    except Exception as exc:
-        print(f"ws browser handshake failed user={sess.get('user')}: {exc}", flush=True)
-        await ws_client.close()
-        raise
-
-    async def pump(src, dst):
-        async for msg in src:
-            sess["last"] = time.time()
-            if msg.type == aiohttp.WSMsgType.TEXT:
-                await dst.send_str(msg.data)
-            elif msg.type == aiohttp.WSMsgType.BINARY:
-                await dst.send_bytes(msg.data)
-            elif msg.type in (aiohttp.WSMsgType.PING, aiohttp.WSMsgType.PONG):
-                continue
-            else:
-                break
-
-    touch = asyncio.create_task(touch_loop(ws_server, sess))
-    try:
-        await asyncio.gather(pump(ws_server, ws_client), pump(ws_client, ws_server))
-    finally:
-        touch.cancel()
-        await ws_client.close()
-        if not ws_server.closed:
-            await ws_server.close()
-    return ws_server
+                    drop(sid, publish=False)
+                    removed = True
+            if removed:
+                save()
+                publish_nginx()
+            elif touched:
+                save()
 
 async def login(request):
     if request.method == "GET":
@@ -323,6 +359,7 @@ async def login(request):
         else:
             sess["last"] = time.time()
             save()
+            publish_nginx()
     resp = web.HTTPFound("/starting")
     resp.set_cookie("sid", sid, httponly=True, secure=True, samesite="Lax", max_age=MAX_AGE, path="/")
     return resp
@@ -334,7 +371,7 @@ async def starting(request):
     if service_ready(sess["port"]):
         raise web.HTTPFound("/")
     if not container_up(sess["name"]):
-        logs = sh(["docker", "logs", "--tail", "20", sess["name"]]).stderr
+        logs = html.escape(sh(["docker", "logs", "--tail", "20", sess["name"]]).stderr or "")
         return page("Браузер", f"<p>Chrome остановился.</p><pre>{logs}</pre>", 500)
     return page("Браузер", f"<p>Запускается Chrome для {sess['user']}. Обычно это меньше минуты.</p><meta http-equiv=\"refresh\" content=\"2\">")
 
@@ -343,27 +380,15 @@ async def handle(request):
         return await login(request)
     if request.path == "/starting":
         return await starting(request)
-    sess = SESSIONS.get(request.cookies.get("sid", ""))
-    if not sess or not container_up(sess.get("name", "")):
-        raise web.HTTPFound("/login")
-    sess["last"] = time.time()
-    if request.headers.get("Upgrade", "").lower() == "websocket":
-        return await ws_proxy(request, sess)
-    return await http_proxy(request, sess)
+    raise web.HTTPFound("/login")
 
 async def init(app):
-    global CLIENT
-    CLIENT = aiohttp.ClientSession(
-        auto_decompress=False,
-        timeout=aiohttp.ClientTimeout(total=None, sock_connect=15),
-        connector=aiohttp.TCPConnector(ssl=False),
-    )
     load()
+    await asyncio.to_thread(publish_nginx)
     app["reaper"] = asyncio.create_task(reaper())
 
 async def cleanup(app):
     app["reaper"].cancel()
-    await CLIENT.close()
 
 app = web.Application(client_max_size=50 * 1024 * 1024)
 app.router.add_route("*", "/{tail:.*}", handle)
@@ -371,4 +396,7 @@ app.on_startup.append(init)
 app.on_cleanup.append(cleanup)
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--write-nginx":
+        load()
+        raise SystemExit(0 if publish_nginx() else 1)
     web.run_app(app, host="127.0.0.1", port=8080, print=None)
