@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import asyncio, base64, hmac, json, os, re, secrets, socket, ssl, subprocess, time
+import asyncio, base64, hmac, html, json, os, re, secrets, shutil, socket, ssl, subprocess, time
 import aiohttp
 from aiohttp import web
 
@@ -33,10 +33,30 @@ def container_up(name):
     return r.returncode == 0 and r.stdout.strip() == "true"
 
 def host_port(name):
-    r = sh(["docker", "port", name, "6901/tcp"])
-    if r.returncode != 0 or not r.stdout.strip():
-        return None
-    return int(r.stdout.strip().splitlines()[0].rsplit(":", 1)[1])
+    inspected = sh(["docker", "inspect", "-f", "{{json .NetworkSettings.Ports}}", name])
+    if inspected.returncode == 0:
+        try:
+            data = json.loads(inspected.stdout.strip() or "null")
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, dict):
+            for item in data.get("6901/tcp") or []:
+                host_port_value = str((item or {}).get("HostPort", ""))
+                if host_port_value.isdigit():
+                    return int(host_port_value)
+    listed = sh(["docker", "port", name, "6901/tcp"])
+    for line in (listed.stdout or "").splitlines():
+        part = line.strip().split("->")[-1].strip()
+        maybe = part.rsplit(":", 1)[-1]
+        if maybe.isdigit():
+            return int(maybe)
+    return None
+
+def container_failure(name):
+    state = sh(["docker", "inspect", "-f", "{{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}", name])
+    logs = sh(["docker", "logs", "--tail", "40", name])
+    text = "\n".join(part.strip() for part in (state.stdout, state.stderr, logs.stdout, logs.stderr) if part and part.strip())
+    return text[-1200:] or "container has no port"
 
 def load_users():
     found = {}
@@ -128,13 +148,13 @@ async def start_container(user):
     sid = secrets.token_urlsafe(24)
     name = f"br-{user}"
     home = os.path.join(ROOT, "homes", user)
-    profile = os.path.join(home, "chrome")
-    os.makedirs(profile, exist_ok=True)
+    os.makedirs(home, exist_ok=True)
+    stray = os.path.join(home, "chrome")
+    if os.path.isdir(stray) and not os.path.isdir(os.path.join(home, ".config")):
+        shutil.rmtree(stray)
     os.chown(home, 1000, 1000)
-    os.chown(profile, 1000, 1000)
     os.chmod(home, 0o700)
-    os.chmod(profile, 0o700)
-    clear_locks(profile)
+    clear_locks(os.path.join(home, ".config", "google-chrome"))
     sh(["docker", "rm", "-f", name])
     vnc = secrets.token_hex(12)
     auth = "Basic " + base64.b64encode(f"kasm_user:{vnc}".encode()).decode()
@@ -142,22 +162,25 @@ async def start_container(user):
         "docker", "run", "-d", "--name", name,
         "--label", "browser.session=1", "--label", f"browser.user={user}",
         "--shm-size=1g", "--memory=3g", "--memory-swap=3g", "--cpus=2", "--pids-limit=1024",
-        "-p", "127.0.0.1::6901",
-        "-v", f"{profile}:/home/kasm-user/.config/google-chrome",
+        "-p", "127.0.0.1:0:6901",
+        "-v", f"{home}:/home/kasm-user",
         "-e", f"VNC_PW={vnc}", "-e", "LAUNCH_URL=https://www.google.com", "-e", "TZ=Europe/Amsterdam",
         IMAGE,
     ])
     if r.returncode != 0:
         raise RuntimeError(r.stderr[-800:] or "docker run failed")
     port = None
-    for _ in range(50):
+    for _ in range(30):
         port = await asyncio.to_thread(host_port, name)
         if port:
             break
-        await asyncio.sleep(0.2)
+        if not await asyncio.to_thread(container_up, name):
+            break
+        await asyncio.sleep(0.5)
     if not port:
+        detail = await asyncio.to_thread(container_failure, name)
         sh(["docker", "rm", "-f", name])
-        raise RuntimeError("container has no port")
+        raise RuntimeError(detail)
     SESSIONS[sid] = {
         "user": user, "name": name, "port": port, "auth": auth,
         "last": time.time(), "created": time.time(),
@@ -296,7 +319,7 @@ async def login(request):
             try:
                 sid = await start_container(user)
             except Exception as e:
-                return page("Браузер", f"<p>Не удалось запустить Chrome.</p><pre>{e}</pre>", 500)
+                return page("Браузер", "<p>Не удалось запустить Chrome.</p><pre>" + html.escape(str(e)) + "</pre>", 500)
         else:
             sess["last"] = time.time()
             save()
