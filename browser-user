@@ -1,0 +1,74 @@
+#!/bin/bash
+set -euo pipefail
+FILE=/var/lib/browser/users
+DOC=/root/browser-password.txt
+DOMAIN="ainiout.ru"
+if [ -f /var/lib/browser/domain ]; then
+  DOMAIN="$(tr -d '[:space:]' < /var/lib/browser/domain)"
+fi
+if [ "$(id -u)" -ne 0 ]; then
+  echo "Запусти: sudo browser-user add имя" >&2
+  exit 1
+fi
+touch "$FILE"
+chmod 600 "$FILE"
+valid() { [[ "$1" =~ ^[a-z][a-z0-9_-]{1,31}$ ]]; }
+publish() {
+  umask 077
+  {
+    echo "Адрес: https://${DOMAIN}"
+    echo "Имя и пароль:"
+    cat "$FILE"
+  } > "$DOC"
+  chmod 600 "$DOC"
+}
+exists() { awk '{print $1}' "$FILE" | grep -qx "$1"; }
+drop_line() {
+  local tmp
+  tmp="$(mktemp)"
+  grep -v -E "^$1 " "$FILE" > "$tmp" || true
+  mv "$tmp" "$FILE"
+  chmod 600 "$FILE"
+}
+cmd="${1:-}"
+name="${2:-}"
+case "$cmd" in
+  add|pass)
+    valid "$name" || { echo "Имя латиницей с маленькой буквы, например masha" >&2; exit 1; }
+    if [ "$cmd" = add ] && exists "$name"; then
+      echo "Учётка $name уже есть. Новый пароль: sudo browser-user pass $name" >&2
+      exit 1
+    fi
+    if [ "$cmd" = pass ] && ! exists "$name"; then
+      echo "Учётки $name нет. Создай: sudo browser-user add $name" >&2
+      exit 1
+    fi
+    pw="${3:-$(openssl rand -hex 8)}"
+    [[ "$pw" =~ ^[A-Za-z0-9._-]{8,64}$ ]] || { echo "Пароль: 8–64 символа, без пробелов" >&2; exit 1; }
+    drop_line "$name"
+    printf '%s %s\n' "$name" "$pw" >> "$FILE"
+    publish
+    echo "Логин: $name"
+    echo "Пароль: $pw"
+    ;;
+  del)
+    valid "$name" || exit 1
+    exists "$name" || { echo "Учётки $name нет" >&2; exit 1; }
+    docker rm -f "br-$name" >/dev/null 2>&1 || true
+    rm -rf "/var/lib/browser/homes/$name"
+    drop_line "$name"
+    publish
+    echo "Учётка $name удалена вместе с сохранёнными входами"
+    ;;
+  list)
+    awk '{print $1}' "$FILE"
+    publish
+    ;;
+  *)
+    echo "sudo browser-user add имя" >&2
+    echo "sudo browser-user pass имя" >&2
+    echo "sudo browser-user del имя" >&2
+    echo "sudo browser-user list" >&2
+    exit 1
+    ;;
+esac
