@@ -31,7 +31,7 @@ def container_up(name):
     r = sh(["docker", "inspect", "-f", "{{.State.Running}}", name])
     return r.returncode == 0 and r.stdout.strip() == "true"
 
-def host_port(name):
+def host_port(name, container_port="6901/tcp"):
     inspected = sh(["docker", "inspect", "-f", "{{json .NetworkSettings.Ports}}", name])
     if inspected.returncode == 0:
         try:
@@ -39,11 +39,11 @@ def host_port(name):
         except json.JSONDecodeError:
             data = None
         if isinstance(data, dict):
-            for item in data.get("6901/tcp") or []:
+            for item in data.get(container_port) or []:
                 host_port_value = str((item or {}).get("HostPort", ""))
                 if host_port_value.isdigit():
                     return int(host_port_value)
-    listed = sh(["docker", "port", name, "6901/tcp"])
+    listed = sh(["docker", "port", name, container_port])
     for line in (listed.stdout or "").splitlines():
         part = line.strip().split("->")[-1].strip()
         maybe = part.rsplit(":", 1)[-1]
@@ -83,9 +83,10 @@ def load():
         return
     for sid, sess in data.items():
         if sess.get("user") and container_up(sess["name"]):
-            port = host_port(sess["name"])
+            port = host_port(sess["name"], "6901/tcp")
             if port:
                 sess["port"] = port
+                sess["audio"] = host_port(sess["name"], "4901/tcp")
                 SESSIONS[sid] = sess
         elif sess.get("name"):
             sh(["docker", "rm", "-f", sess["name"]])
@@ -98,31 +99,21 @@ def read_domain():
         domain = "ainiout.ru"
     return domain if DOMAIN_RE.match(domain) else "ainiout.ru"
 
-def render_site(domain, sessions):
-    switches = []
-    named = []
-    for sess in sessions[:8]:
-        sid = str(sess.get("sid", ""))
-        auth = str(sess.get("auth", ""))
-        try:
-            port = int(sess.get("port"))
-        except (TypeError, ValueError):
-            continue
-        if not SID_RE.match(sid) or not AUTH_RE.match(auth) or not 1 <= port <= 65535:
-            continue
-        code = 461 + len(named)
-        label = f"br{len(named)}"
-        switches.append(f'            error_page {code} = @{label};')
-        switches.append(f'            if ($cookie_sid = "{sid}") {{ return {code}; }}')
-        named.append(f"""
+def proxy_named(label, port, auth, root=False):
+    rewrite = "        rewrite ^ / break;\n" if root else ""
+    host = "127.0.0.1" if root else "$host"
+    redirect = "" if root else f"""
+        proxy_redirect https://127.0.0.1:{port}/ https://$host/;
+        proxy_redirect http://127.0.0.1:{port}/ https://$host/;"""
+    return f"""
     location @{label} {{
         internal;
-        proxy_pass https://127.0.0.1:{port};
+{rewrite}        proxy_pass https://127.0.0.1:{port};
         proxy_ssl_verify off;
         proxy_ssl_server_name on;
         proxy_ssl_name 127.0.0.1;
         proxy_http_version 1.1;
-        proxy_set_header Host $host;
+        proxy_set_header Host {host};
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $http_connection;
         proxy_set_header Authorization "{auth}";
@@ -130,16 +121,44 @@ def render_site(domain, sessions):
         proxy_set_header X-Forwarded-Proto https;
         proxy_buffering off;
         proxy_request_buffering off;
+        proxy_max_temp_file_size 0;
+        tcp_nodelay on;
         proxy_read_timeout 3600s;
-        proxy_send_timeout 3600s;
-        proxy_redirect https://127.0.0.1:{port}/ https://$host/;
-        proxy_redirect http://127.0.0.1:{port}/ https://$host/;
+        proxy_send_timeout 3600s;{redirect}
         client_max_body_size 50m;
     }}
-""")
+"""
+
+def session_routes(sessions, key, prefix):
+    switches = []
+    named = []
+    for sess in sessions[:8]:
+        sid = str(sess.get("sid", ""))
+        auth = str(sess.get("auth", ""))
+        try:
+            port = int(sess.get(key))
+        except (TypeError, ValueError):
+            continue
+        if not SID_RE.match(sid) or not AUTH_RE.match(auth) or not 1 <= port <= 65535:
+            continue
+        code = 461 + len(named)
+        label = f"{prefix}{len(named)}"
+        switches.append(f"            error_page {code} = @{label};")
+        switches.append(f'            if ($cookie_sid = "{sid}") {{ return {code}; }}')
+        named.append(proxy_named(label, port, auth, root=(key == "audio")))
     route = "\n".join(switches)
     if route:
         route += "\n"
+    return route, "".join(named)
+
+def render_site(domain, sessions):
+    screen_route, screen_named = session_routes(sessions, "port", "br")
+    audio_route, audio_named = session_routes(sessions, "audio", "au")
+    if not audio_route:
+        audio_route = "            return 404;\n"
+        audio_fallback = ""
+    else:
+        audio_fallback = "            return 404;\n"
     return f"""server {{
     listen 80;
     server_name {domain};
@@ -166,15 +185,30 @@ server {{
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_read_timeout 60s;
     }}
-    location / {{
-{route}            return 302 /login;
+    location = /jsmpeg.min.js {{
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
     }}
-{''.join(named)}}}
+    location = / {{
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }}
+    location = /audio {{
+{audio_route}{audio_fallback}    }}
+    location / {{
+{screen_route}            return 302 /login;
+    }}
+{screen_named}{audio_named}}}
 """
 
 def publish_nginx():
     routes = [
-        {"sid": sid, "port": sess.get("port"), "auth": sess.get("auth", "")}
+        {"sid": sid, "port": sess.get("port"), "audio": sess.get("audio"), "auth": sess.get("auth", "")}
         for sid, sess in SESSIONS.items()
     ]
     text = render_site(read_domain(), routes)
@@ -279,28 +313,39 @@ async def start_container(user):
     r = await asyncio.to_thread(sh, [
         "docker", "run", "-d", "--name", name,
         "--label", "browser.session=1", "--label", f"browser.user={user}",
-        "--shm-size=1g", "--memory=3g", "--memory-swap=3g", "--cpus=2", "--pids-limit=1024",
+        "--shm-size=2g", "--memory=4g", "--memory-swap=5g", "--cpus=3",
         "-p", "127.0.0.1:0:6901",
+        "-p", "127.0.0.1:0:4901",
         "-v", f"{home}:/home/kasm-user",
-        "-e", f"VNC_PW={vnc}", "-e", "LAUNCH_URL=https://www.google.com", "-e", "TZ=Europe/Amsterdam",
+        "-e", f"VNC_PW={vnc}",
+        "-e", "LAUNCH_URL=https://www.google.com",
+        "-e", "TZ=Europe/Amsterdam",
+        "-e", "VNC_RESOLUTION=1280x720",
+        "-e", "START_PULSEAUDIO=1",
+        "-e", "KASM_SVC_AUDIO=1",
         IMAGE,
     ])
     if r.returncode != 0:
         raise RuntimeError(r.stderr[-800:] or "docker run failed")
     port = None
     for _ in range(30):
-        port = await asyncio.to_thread(host_port, name)
-        if port:
-            break
-        if not await asyncio.to_thread(container_up, name):
+        port = await asyncio.to_thread(host_port, name, "6901/tcp")
+        if port or not await asyncio.to_thread(container_up, name):
             break
         await asyncio.sleep(0.5)
+    audio = None
+    if port:
+        for _ in range(20):
+            audio = await asyncio.to_thread(host_port, name, "4901/tcp")
+            if audio or not await asyncio.to_thread(container_up, name):
+                break
+            await asyncio.sleep(0.5)
     if not port:
         detail = await asyncio.to_thread(container_failure, name)
         sh(["docker", "rm", "-f", name])
         raise RuntimeError(detail)
     SESSIONS[sid] = {
-        "user": user, "name": name, "port": port, "auth": auth,
+        "user": user, "name": name, "port": port, "audio": audio, "auth": auth,
         "last": time.time(), "created": time.time(),
     }
     save()
@@ -349,8 +394,9 @@ async def login(request):
         return login_form("Неверное имя или пароль")
     async with LOCK:
         sid, sess = find_user(user)
-        if not (sess and container_up(sess["name"])):
-            if running_count() >= MAX_SESSIONS:
+        own = 1 if sess and container_up(sess["name"]) else 0
+        if not (sess and own and sess.get("audio")):
+            if running_count() - own >= MAX_SESSIONS:
                 return page("Браузер", "<p>Сейчас заняты все 3 браузера. Подожди, пока кто-то выйдет.</p>", 503)
             try:
                 sid = await start_container(user)
@@ -375,11 +421,65 @@ async def starting(request):
         return page("Браузер", f"<p>Chrome остановился.</p><pre>{logs}</pre>", 500)
     return page("Браузер", f"<p>Запускается Chrome для {sess['user']}. Обычно это меньше минуты.</p><meta http-equiv=\"refresh\" content=\"2\">")
 
+SHELL = """<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Браузер</title>
+<style>
+html,body{margin:0;height:100%;background:#000}
+iframe{position:fixed;inset:0;width:100%;height:100%;border:0}
+button{position:fixed;right:16px;bottom:16px;z-index:2;padding:10px 14px;border:0;border-radius:999px;background:#efe7d2;color:#161616;font:16px sans-serif}
+</style>
+<iframe id="view" src="/index.html?autoconnect=1&amp;resize=scale" allow="autoplay; fullscreen"></iframe>
+<button id="sound" type="button">Включить звук</button>
+<script src="/jsmpeg.min.js"></script>
+<script>
+var player = null;
+function startSound() {
+  if (player) return;
+  var canvas = document.createElement("canvas");
+  canvas.hidden = true;
+  document.body.appendChild(canvas);
+  player = new JSMpeg.Player("wss://" + location.host + "/audio", {
+    canvas: canvas,
+    audio: true,
+    video: false,
+    disableWebAssembly: true,
+    pauseWhenHidden: false
+  });
+  var button = document.getElementById("sound");
+  button.textContent = "Звук включён";
+}
+document.getElementById("sound").addEventListener("click", startSound);
+var view = document.getElementById("view");
+view.addEventListener("load", function () {
+  try {
+    view.contentWindow.addEventListener("pointerdown", startSound, {once: true});
+  } catch (error) {}
+});
+</script>
+"""
+
+async def home(request):
+    if not SESSIONS.get(request.cookies.get("sid", "")):
+        raise web.HTTPFound("/login")
+    return web.Response(text=SHELL, content_type="text/html", headers={"Cache-Control": "no-store"})
+
+async def jsmpeg(request):
+    path = os.path.join(ROOT, "jsmpeg.min.js")
+    if not os.path.isfile(path):
+        return web.Response(status=404, text="no player")
+    return web.FileResponse(path)
+
 async def handle(request):
     if request.path == "/login":
         return await login(request)
     if request.path == "/starting":
         return await starting(request)
+    if request.path == "/jsmpeg.min.js":
+        return await jsmpeg(request)
+    if request.path == "/":
+        return await home(request)
     raise web.HTTPFound("/login")
 
 async def init(app):

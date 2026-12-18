@@ -81,8 +81,10 @@ printf '%s\n' "$DOMAIN" > /var/lib/browser/domain
 chmod 644 /var/lib/browser/domain
 rm -f /var/lib/browser/sessions.json /var/lib/browser/password
 fetch broker.py /var/lib/browser/broker.py
+fetch jsmpeg.min.js /var/lib/browser/jsmpeg.min.js
 fetch browser-user /usr/local/bin/browser-user
 chmod 755 /usr/local/bin/browser-user /var/lib/browser/broker.py
+chmod 644 /var/lib/browser/jsmpeg.min.js
 python3 -m py_compile /var/lib/browser/broker.py
 
 if [ ! -s /var/lib/browser/users ]; then
